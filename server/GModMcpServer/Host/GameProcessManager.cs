@@ -216,7 +216,14 @@ public sealed class GameProcessManager
         }
     }
 
-    public CloseMethod Close(TimeSpan? gracefulWait)
+    public CloseResult Close(TimeSpan? gracefulWait)
+    {
+        var sw = Stopwatch.StartNew();
+        var method = CloseCore(gracefulWait);
+        return new CloseResult(method, sw.Elapsed);
+    }
+
+    private CloseMethod CloseCore(TimeSpan? gracefulWait)
     {
         lock (_gate)
         {
@@ -332,15 +339,50 @@ public sealed class GameProcessManager
         return target;
     }
 
-    // Posts the X-button close signal (WM_SYSCOMMAND/SC_CLOSE) to GMod's main game
-    // window — the clean-shutdown trigger. Returns true if the window was found and
-    // the message posted.
+    // Delivers the X-button close signal (WM_SYSCOMMAND/SC_CLOSE) to GMod's main game
+    // window, the clean-shutdown trigger. Returns true if the window was found and the
+    // message delivered.
+    //
+    // The engine silently drops SC_CLOSE while it believes Alt is held (an accidental
+    // Alt+F4 guard read via GetKeyState). That view is the game thread's own key state,
+    // which goes stale with Alt down if the game loses focus mid Alt+Tab, and then every
+    // close is ignored. AttachThreadInput shares that key state with this thread, so clear
+    // Alt there and send the close synchronously while still attached.
     [SupportedOSPlatform("windows")]
     private static bool TryRequestWindowClose()
     {
         var target = FindGameWindow();
         if (target == IntPtr.Zero) return false;
-        return Native.PostMessage(target, Native.WM_SYSCOMMAND, Native.SC_CLOSE, IntPtr.Zero);
+
+        var gameThread = Native.GetWindowThreadProcessId(target, out _);
+        var myThread = Native.GetCurrentThreadId();
+        Native.PeekMessage(out _, IntPtr.Zero, 0, 0, Native.PM_NOREMOVE); // attaching needs an input queue on this thread
+        var attached = gameThread != 0 && gameThread != myThread
+            && Native.AttachThreadInput(myThread, gameThread, true);
+        try
+        {
+            if (attached) ReleaseAltKeys();
+            var sent = Native.SendMessageTimeout(target, Native.WM_SYSCOMMAND, Native.SC_CLOSE, IntPtr.Zero,
+                Native.SMTO_ABORTIFHUNG, 5000, out _);
+            return sent != IntPtr.Zero
+                || Native.PostMessage(target, Native.WM_SYSCOMMAND, Native.SC_CLOSE, IntPtr.Zero);
+        }
+        finally
+        {
+            if (attached) Native.AttachThreadInput(myThread, gameThread, false);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void ReleaseAltKeys()
+    {
+        var keys = new byte[256];
+        if (!Native.GetKeyboardState(keys)) return;
+        foreach (var vk in new[] { Native.VK_MENU, Native.VK_LMENU, Native.VK_RMENU })
+        {
+            keys[vk] &= 0x7F; // high bit = down; keep the toggle bit
+        }
+        Native.SetKeyboardState(keys);
     }
 
     /// <summary>
@@ -471,6 +513,36 @@ public sealed class GameProcessManager
     {
         public const uint WM_SYSCOMMAND = 0x0112;
         public static readonly IntPtr SC_CLOSE = (IntPtr)0xF060;
+        public const uint SMTO_ABORTIFHUNG = 0x0002;
+        public const uint PM_NOREMOVE = 0x0000;
+        public const int VK_MENU = 0x12;
+        public const int VK_LMENU = 0xA4;
+        public const int VK_RMENU = 0xA5;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public int ptX;
+            public int ptY;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam,
+            uint flags, uint timeoutMs, out IntPtr result);
+
+        [DllImport("user32.dll")]
+        public static extern bool PeekMessage(out MSG msg, IntPtr hWnd, uint filterMin, uint filterMax, uint removeMsg);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetKeyboardState(byte[] keyState);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetKeyboardState(byte[] keyState);
 
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -514,6 +586,8 @@ public sealed record ProcessSnapshot(bool Running, int? Pid, string? Name, TimeS
 
 /// <summary>One process running under a game image name. ParentPid and CommandLine are null when WMI is unavailable.</summary>
 internal sealed record GameProcessInfo(int Pid, string Name, int? ParentPid, string? CommandLine, bool HasMainWindow);
+
+public sealed record CloseResult(CloseMethod Method, TimeSpan Elapsed);
 
 public enum CloseMethod
 {

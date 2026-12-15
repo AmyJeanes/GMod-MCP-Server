@@ -42,7 +42,8 @@ public sealed class CloseTool : IHostTool
             seconds = Math.Max(0, s);
         }
 
-        var method = force ? _proc.Close(TimeSpan.Zero) : _proc.Close(TimeSpan.FromSeconds(seconds));
+        var closed = force ? _proc.Close(TimeSpan.Zero) : _proc.Close(TimeSpan.FromSeconds(seconds));
+        var method = closed.Method;
 
         if (method == CloseMethod.NotRunning)
         {
@@ -63,6 +64,7 @@ public sealed class CloseTool : IHostTool
                 _ => "killed",
             },
             ["config_saved"] = clean,
+            ["seconds"] = Math.Round(closed.Elapsed.TotalSeconds, 1),
         };
         if (method == CloseMethod.KilledAfterTimeout)
         {
