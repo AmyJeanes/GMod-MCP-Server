@@ -190,11 +190,11 @@ public sealed class LaunchTool : IHostTool
             var fireAndForget = new JsonObject
             {
                 ["ok"] = true,
-                ["pid"] = p.Id,
+                ["launcher_pid"] = p.Id,
                 ["args"] = string.Join(" ", argList),
                 ["bootstrap"] = bootstrapNote,
                 ["bridge_ready"] = false,
-                ["note"] = "wait_for_bridge=false: returning immediately. Use host_status to check when the bridge is ready."
+                ["note"] = "wait_for_bridge=false: returning immediately. launcher_pid may hand off to another process (gmod_win64.exe on x86-64); host_status reports the game's pid once it's up."
                     + (background ? " (background ignored: it needs wait_for_bridge to run the focus watcher.)" : ""),
             };
             return HostToolHelpers.Ok(fireAndForget.ToJsonString());
@@ -222,10 +222,15 @@ public sealed class LaunchTool : IHostTool
             if (_proc.DemoteFromForeground(userWindow)) demotes++;
         }
 
+        // The launcher hands off to the real game process (gmod_win64.exe on x86-64), so
+        // report the detected game's pid rather than the one Process.Start returned.
+        var game = _proc.Snapshot();
         var result = new JsonObject
         {
             ["ok"] = ready,
-            ["pid"] = p.Id,
+            ["pid"] = game.Pid,
+            ["process"] = game.Name is null ? null : game.Name + ".exe",
+            ["launcher_pid"] = p.Id,
             ["args"] = string.Join(" ", argList),
             ["bootstrap"] = bootstrapNote,
             ["bridge_ready"] = ready,

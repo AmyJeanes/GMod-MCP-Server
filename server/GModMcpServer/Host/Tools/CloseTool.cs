@@ -13,11 +13,12 @@ public sealed class CloseTool : IHostTool
     public string Name => "host_close";
 
     public string Description =>
-        "Close the running GMod process (located by name, regardless of who launched it). " +
+        "Close the running GMod process (located by name - gmod.exe, or gmod_win64.exe on the x86-64 " +
+        "branch - regardless of who launched it). " +
         "By default does a clean shutdown — posts the window-close signal so GMod saves its " +
         "config, which is the only way capability grants (mcp_allow_*) and mcp_enable set this " +
         "session persist to the next launch — waiting up to graceful_seconds before falling back " +
-        "to a kill. Pass force=true to skip straight to killing the process tree (faster, but the " +
+        "to a kill. Pass force=true to skip straight to killing the game's process tree, helpers included (faster, but the " +
         "config is not saved so this-session grants are lost).";
 
     public JsonElement InputSchema { get; } = HostToolHelpers.ParseSchema("""
@@ -45,7 +46,8 @@ public sealed class CloseTool : IHostTool
 
         if (method == CloseMethod.NotRunning)
         {
-            var notRunning = new JsonObject { ["ok"] = true, ["closed"] = false, ["reason"] = "no gmod.exe process is currently running" };
+            var notRunning = new JsonObject { ["ok"] = true, ["closed"] = false, ["reason"] = "no GMod process ("
+                + string.Join(" / ", GameProcessManager.ProcessNames.Select(n => n + ".exe")) + ") is currently running" };
             return ValueTask.FromResult(HostToolHelpers.Ok(notRunning.ToJsonString()));
         }
 

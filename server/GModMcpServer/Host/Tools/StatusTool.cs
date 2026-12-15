@@ -23,8 +23,9 @@ public sealed class StatusTool : IHostTool
     public string Name => "host_status";
 
     public string Description =>
-        "Report whether GMod is running, whether the MCP bridge is reachable (a live ping is " +
-        "sent when GMod is detected), and the current tool count and capability state. " +
+        "Report whether a GMod process is running, whether the MCP bridge is reachable (always " +
+        "pinged live, so a working bridge shows even if process detection misses the game), and the " +
+        "current tool count and capability state. " +
         "Useful for diagnosing why a tool call isn't working.";
 
     public JsonElement InputSchema { get; } = HostToolHelpers.ParseSchema("""
@@ -41,45 +42,42 @@ public sealed class StatusTool : IHostTool
             ["tools"] = manifest.Tools.Count,
         };
 
-        BridgePingResult? ping = null;
-        if (snap.Running)
+        // Ping even when no game process is detected: the bridge is the real test of a live
+        // game, so a process-detection miss mustn't hide a working bridge (or vice versa).
+        var ping = await _pinger.PingAsync(ct).ConfigureAwait(false);
+        var gameUp = snap.Running || ping.Reachable;
+        bridgeNode["reachable"] = ping.Reachable;
+        bridgeNode["latency_ms"] = ping.Reachable ? ping.LatencyMs : null;
+        bridgeNode["enabled"] = ping.Enabled;
+        bridgeNode["map"] = ping.Map;
+        bridgeNode["maxplayers"] = ping.MaxPlayers;
+        bridgeNode["singleplayer"] = ping.SinglePlayer;
+        bridgeNode["bootstrap_pending"] = ping.BootstrapPending;
+        bridgeNode["bootstrap_error"] = ping.BootstrapError;
+        if (ping.BootstrapError != null)
         {
-            var p = await _pinger.PingAsync(ct).ConfigureAwait(false);
-            ping = p;
-            bridgeNode["reachable"] = p.Reachable;
-            bridgeNode["latency_ms"] = p.LatencyMs;
-            bridgeNode["enabled"] = p.Enabled;
-            bridgeNode["map"] = p.Map;
-            bridgeNode["maxplayers"] = p.MaxPlayers;
-            bridgeNode["singleplayer"] = p.SinglePlayer;
-            bridgeNode["bootstrap_pending"] = p.BootstrapPending;
-            bridgeNode["bootstrap_error"] = p.BootstrapError;
-            if (p.BootstrapError != null)
-            {
-                bridgeNode["hint"] = p.BootstrapError;
-            }
-            else if (!p.Reachable)
+            bridgeNode["hint"] = ping.BootstrapError;
+        }
+        else if (!ping.Reachable)
+        {
+            if (snap.Running)
             {
                 bridgeNode["hint"] = "GMod is running but the bridge didn't respond — likely still loading, or paused on a menu.";
             }
-            else if (p.BootstrapPending == true)
-            {
-                bridgeNode["hint"] = "Bridge reachable but the host_launch bootstrap is still in progress (workshop mount or post-mount map transition).";
-            }
-            else if (p.Enabled == false)
-            {
-                bridgeNode["hint"] = "Bridge reachable but mcp_enable is 0. Run `mcp_enable 1` in the GMod console to allow tool dispatch.";
-            }
         }
-        else
+        else if (!snap.Running)
         {
-            bridgeNode["reachable"] = false;
-            bridgeNode["latency_ms"] = null;
-            bridgeNode["enabled"] = null;
-            bridgeNode["map"] = null;
-            bridgeNode["maxplayers"] = null;
-            bridgeNode["singleplayer"] = null;
-            bridgeNode["bootstrap_pending"] = null;
+            bridgeNode["hint"] = "The bridge responded but no GMod process was detected by name ("
+                + string.Join(" / ", GameProcessManager.ProcessNames.Select(n => n + ".exe"))
+                + "). The game is up; host_close, the pid and the -condebug check can't see it.";
+        }
+        else if (ping.BootstrapPending == true)
+        {
+            bridgeNode["hint"] = "Bridge reachable but the host_launch bootstrap is still in progress (workshop mount or post-mount map transition).";
+        }
+        else if (ping.Enabled == false)
+        {
+            bridgeNode["hint"] = "Bridge reachable but mcp_enable is 0. Run `mcp_enable 1` in the GMod console to allow tool dispatch.";
         }
 
         // Capabilities: prefer the live convar values carried on the ping (so a convar
@@ -89,7 +87,7 @@ public sealed class StatusTool : IHostTool
         foreach (var cap in manifest.Capabilities.Values)
         {
             var current = cap.Current;
-            if (ping is { Capabilities: { } liveCaps } && liveCaps.TryGetValue(cap.Id, out var liveVal))
+            if (ping.Capabilities is { } liveCaps && liveCaps.TryGetValue(cap.Id, out var liveVal))
             {
                 current = liveVal;
             }
@@ -109,13 +107,13 @@ public sealed class StatusTool : IHostTool
         // persists across sessions (-condebug appends), so a stale file can be "present"
         // while this session has no -condebug. Surfaced prominently so the agent knows
         // up-front whether engine output is being captured, rather than silently missing it.
-        var realCmdline = snap.Running ? _proc.GetRunningCommandLine() : null;
+        var realCmdline = snap.CommandLine;
         var condebug = snap.Running ? GameProcessManager.HasCondebug(realCmdline) : (bool?)null;
         var lastWrite = _engineLog.LastWriteUtc;
         var recentlyWritten = lastWrite is { } t && (DateTime.UtcNow - t).TotalSeconds < 30;
 
         string engineNote;
-        if (!snap.Running)
+        if (!gameUp)
             engineNote = "GMod isn't running.";
         else if (condebug == true)
             engineNote = "-condebug is on: engine output is captured to console.log — read it with engine_log; serious warnings also ride engine_events.";
@@ -131,7 +129,7 @@ public sealed class StatusTool : IHostTool
         var engineNode = new JsonObject
         {
             ["condebug"] = condebug,
-            ["capturing"] = snap.Running ? (condebug ?? recentlyWritten) : (bool?)null,
+            ["capturing"] = gameUp ? (condebug ?? recentlyWritten) : (bool?)null,
             ["present"] = _engineLog.Present,
             ["path"] = _engineLog.Path,
             ["recently_written"] = recentlyWritten,
@@ -146,6 +144,7 @@ public sealed class StatusTool : IHostTool
             {
                 ["running"] = snap.Running,
                 ["pid"] = snap.Pid,
+                ["process"] = snap.Name is null ? null : snap.Name + ".exe",
                 ["uptime_seconds"] = snap.Uptime?.TotalSeconds,
                 ["last_launch_args"] = string.IsNullOrEmpty(snap.LastArgs) ? null : snap.LastArgs,
             },

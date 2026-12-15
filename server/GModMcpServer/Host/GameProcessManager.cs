@@ -9,15 +9,21 @@ using Microsoft.Extensions.Logging;
 namespace GModMcpServer.Host;
 
 /// <summary>
-/// Tracks the GMod process by name (<c>gmod.exe</c>) rather than by holding the
-/// handle returned from <see cref="Process.Start"/>. The launcher chain re-execs
-/// itself on Windows, so the original handle goes stale within seconds — but only
-/// one gmod.exe ever exists at a time (Steam blocks duplicates), so a name lookup
-/// is both reliable and survives .NET host restarts.
+/// Tracks the GMod process by image name (<see cref="ProcessNames"/>) rather than by holding
+/// the handle returned from <see cref="Process.Start"/>. The launcher hands off to a child
+/// process within seconds (on the x86-64 branch <c>gmod.exe</c> starts <c>gmod_win64.exe</c>),
+/// so the original handle goes stale - but Steam allows only one game at a time, so a name
+/// lookup is reliable and survives .NET host restarts. The game also spawns CEF helpers under
+/// the same image name; <see cref="SelectGameProcess"/> picks the engine process out of them.
 /// </summary>
 public sealed class GameProcessManager
 {
-    private const string ProcessName = "gmod";
+    /// <summary>Image names (without <c>.exe</c>) the game runs as: <c>gmod</c> on the 32-bit branches, <c>gmod_win64</c> on x86-64.</summary>
+    internal static readonly string[] ProcessNames = { "gmod", "gmod_win64" };
+
+    // The game's own process can outlive its window close by a moment, and its CEF helpers
+    // follow it out; anything still alive after this is killed.
+    private static readonly TimeSpan HelperExitGrace = TimeSpan.FromSeconds(3);
 
     private readonly string _gameRoot;
     private readonly ILogger _log;
@@ -32,65 +38,142 @@ public sealed class GameProcessManager
 
     public string GameRoot => _gameRoot;
 
-    public bool IsRunning => FindRunning() is not null;
-
     public ProcessSnapshot Snapshot()
     {
-        var p = FindRunning();
-        if (p is null)
+        var game = FindGame();
+        if (game is null)
         {
-            return new ProcessSnapshot(false, null, null, _lastArgs);
+            return new ProcessSnapshot(false, null, null, null, _lastArgs, null);
         }
+        TimeSpan? uptime = null;
         try
         {
-            var uptime = DateTimeOffset.UtcNow - p.StartTime.ToUniversalTime();
-            return new ProcessSnapshot(true, p.Id, uptime, _lastArgs);
+            using var p = Process.GetProcessById(game.Pid);
+            uptime = DateTimeOffset.UtcNow - p.StartTime.ToUniversalTime();
         }
         catch
         {
-            return new ProcessSnapshot(true, p.Id, null, _lastArgs);
+            // Exited between enumeration and here, or access denied; uptime is informational.
         }
-        finally
-        {
-            p.Dispose();
-        }
+        return new ProcessSnapshot(true, game.Pid, game.Name, uptime, _lastArgs, game.CommandLine);
     }
 
     /// <summary>
-    /// The real command line of the running engine process, read via WMI — works even
-    /// when we didn't launch it (a Steam-started game), unlike <see cref="ProcessSnapshot.LastArgs"/>
-    /// which is only this host's in-memory record. Lets host_status report definitively
-    /// whether <c>-condebug</c> is on. Null off-Windows, when GMod isn't running, or on any
-    /// WMI failure (best-effort — never throws).
+    /// Whether a command line has the <c>-condebug</c> flag (engine console mirrored to console.log).
+    /// Pass <see cref="ProcessSnapshot.CommandLine"/>, the running game's real command line, which is
+    /// right even for a Steam-started game, unlike this host's <see cref="ProcessSnapshot.LastArgs"/>.
     /// </summary>
-    public string? GetRunningCommandLine()
+    public static bool HasCondebug(string? commandLine) => HasArg(commandLine, "-condebug");
+
+    // A bare token, optionally quoted: the x86-64 launcher re-quotes every argument it hands on.
+    private static bool HasArg(string? commandLine, string flag) =>
+        commandLine is not null
+        && Regex.IsMatch(commandLine, @"(?:^|\s)""?" + Regex.Escape(flag) + @"""?(?:\s|$)", RegexOptions.IgnoreCase);
+
+    internal static bool IsGameProcessName(string? name)
     {
-        if (!OperatingSystem.IsWindows()) return null;
-        try { return QueryEngineCommandLine(); }
-        catch { return null; }
+        if (string.IsNullOrEmpty(name)) return false;
+        var bare = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
+        return ProcessNames.Any(n => string.Equals(n, bare, StringComparison.OrdinalIgnoreCase));
     }
 
-    /// <summary>Whether a command line has the <c>-condebug</c> flag (engine console mirrored to console.log).</summary>
-    public static bool HasCondebug(string? commandLine) =>
-        commandLine is not null && Regex.IsMatch(commandLine, @"(?:^|\s)-condebug(?:\s|$)", RegexOptions.IgnoreCase);
-
-    // The launcher spawns several gmod.exe (CEF/Steam helpers carrying --type=); the
-    // engine main is the one with -game. Prefer it; fall back to any non-helper.
-    [SupportedOSPlatform("windows")]
-    private static string? QueryEngineCommandLine()
+    /// <summary>
+    /// Picks the engine process out of every process running under a game image name: drops
+    /// CEF/Steam helpers (<c>--type=</c>) and any launcher that has handed off to a child game
+    /// process, then prefers the one owning a main window, then the one launched with
+    /// <c>-game</c>. Null when only helpers remain (the game itself has exited).
+    /// </summary>
+    internal static GameProcessInfo? SelectGameProcess(IReadOnlyList<GameProcessInfo> candidates)
     {
-        using var searcher = new ManagementObjectSearcher(
-            "SELECT CommandLine FROM Win32_Process WHERE Name = 'gmod.exe'");
-        string? fallback = null;
-        foreach (var o in searcher.Get())
+        var games = candidates
+            .Where(c => c.CommandLine is null || !c.CommandLine.Contains("--type=", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (games.Count == 0) return null;
+
+        var leaves = games.Where(c => !games.Any(o => o.ParentPid == c.Pid)).ToList();
+        var pool = leaves.Count > 0 ? leaves : games;
+        return pool.FirstOrDefault(c => c.HasMainWindow)
+            ?? pool.FirstOrDefault(c => HasArg(c.CommandLine, "-game"))
+            ?? pool[0];
+    }
+
+    private static GameProcessInfo? FindGame() => SelectGameProcess(EnumerateGameProcesses());
+
+    private static List<GameProcessInfo> EnumerateGameProcesses()
+    {
+        var details = OperatingSystem.IsWindows() ? TryQueryProcessDetails() : null;
+        var list = new List<GameProcessInfo>();
+        foreach (var name in ProcessNames)
         {
-            using var mo = o;
-            if (mo["CommandLine"] is not string cmd || cmd.Length == 0) continue;
-            if (cmd.Contains("--type=", StringComparison.OrdinalIgnoreCase)) continue; // CEF/helper
-            if (cmd.Contains("-game", StringComparison.OrdinalIgnoreCase)) return cmd;
-            fallback ??= cmd;
+            foreach (var p in Process.GetProcessesByName(name))
+            {
+                using (p)
+                {
+                    bool hasWindow;
+                    try { hasWindow = p.MainWindowHandle != IntPtr.Zero; }
+                    catch { hasWindow = false; }
+                    int? parent = null;
+                    string? cmd = null;
+                    if (details is not null && details.TryGetValue(p.Id, out var d)) (parent, cmd) = d;
+                    list.Add(new GameProcessInfo(p.Id, name, parent, cmd, hasWindow));
+                }
+            }
         }
-        return fallback;
+        return list;
+    }
+
+    // Parent pid and command line aren't exposed by Process, so read them via WMI. Best-effort:
+    // null on failure, and selection then falls back to the main-window check alone.
+    [SupportedOSPlatform("windows")]
+    private static Dictionary<int, (int? Parent, string? CommandLine)>? TryQueryProcessDetails()
+    {
+        try
+        {
+            var where = string.Join(" OR ", ProcessNames.Select(n => $"Name = '{n}.exe'"));
+            using var searcher = new ManagementObjectSearcher(
+                "SELECT ProcessId, ParentProcessId, CommandLine FROM Win32_Process WHERE " + where);
+            var result = new Dictionary<int, (int?, string?)>();
+            foreach (var o in searcher.Get())
+            {
+                using var mo = o;
+                if (mo["ProcessId"] is not uint pid) continue;
+                int? parent = mo["ParentProcessId"] is uint pp ? (int)pp : null;
+                var cmd = mo["CommandLine"] as string;
+                result[(int)pid] = (parent, string.IsNullOrEmpty(cmd) ? null : cmd);
+            }
+            return result;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static List<int> AllGamePids()
+    {
+        var pids = new List<int>();
+        foreach (var name in ProcessNames)
+        {
+            foreach (var p in Process.GetProcessesByName(name))
+            {
+                pids.Add(p.Id);
+                p.Dispose();
+            }
+        }
+        return pids;
+    }
+
+    private static bool IsAlive(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited && IsGameProcessName(p.ProcessName);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public Process Launch(IEnumerable<string> argList)
@@ -99,15 +182,14 @@ public sealed class GameProcessManager
 
         lock (_gate)
         {
-            var existing = FindRunning();
+            var existing = FindGame();
             if (existing is not null)
             {
-                var pid = existing.Id;
-                existing.Dispose();
                 throw new InvalidOperationException(
-                    "GMod is already running (pid=" + pid + "). Call host_close first.");
+                    "GMod is already running (pid=" + existing.Pid + "). Call host_close first.");
             }
 
+            // gmod.exe is the launcher on every branch; on x86-64 it hands off to gmod_win64.exe.
             var launcher = Path.Combine(_gameRoot, "gmod.exe");
             if (!File.Exists(launcher))
             {
@@ -141,7 +223,7 @@ public sealed class GameProcessManager
             if (NoneRunning()) return CloseMethod.NotRunning;
 
             // Prefer a clean shutdown when a graceful window is allowed. GMod only
-            // writes its archived server convars (cfg/server.vdf — capability grants
+            // writes its archived server convars (cfg/server.vdf - capability grants
             // and mcp_enable) when the window is closed like a user would; killing
             // skips that write and silently drops the grants. Lua can't quit (engine
             // blocklist) and a raw WM_CLOSE is ignored, but the X-button signal
@@ -149,9 +231,11 @@ public sealed class GameProcessManager
             // platforms fall through to the kill.
             if (gracefulWait is { } wait && wait > TimeSpan.Zero && OperatingSystem.IsWindows())
             {
-                if (TryRequestWindowClose() && WaitForAllExit(wait))
+                var game = FindGame();
+                if (TryRequestWindowClose() && WaitForGameExit(game?.Pid, wait))
                 {
                     _log.LogInformation("GMod exited cleanly via window close");
+                    if (!WaitForAllExit(HelperExitGrace)) KillAll();
                     return CloseMethod.CleanWindowClose;
                 }
                 if (NoneRunning()) return CloseMethod.CleanWindowClose;
@@ -165,11 +249,20 @@ public sealed class GameProcessManager
         }
     }
 
-    private static bool NoneRunning()
+    private static bool NoneRunning() => AllGamePids().Count == 0;
+
+    // Waits for the engine process itself, so a lingering CEF helper can't turn a clean,
+    // config-saving exit into a timeout. Without a known pid, waits for every game process.
+    private static bool WaitForGameExit(int? gamePid, TimeSpan timeout)
     {
-        var ps = Process.GetProcessesByName(ProcessName);
-        foreach (var p in ps) p.Dispose();
-        return ps.Length == 0;
+        if (gamePid is not int pid) return WaitForAllExit(timeout);
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            if (!IsAlive(pid)) return true;
+            Thread.Sleep(250);
+        }
+        return !IsAlive(pid);
     }
 
     private static bool WaitForAllExit(TimeSpan timeout)
@@ -183,39 +276,43 @@ public sealed class GameProcessManager
         return NoneRunning();
     }
 
+    // Kills the game's whole tree first so its helpers go with it, then any stragglers
+    // (a launcher still handing off, or helpers orphaned by an earlier crash).
     private void KillAll()
     {
-        foreach (var p in Process.GetProcessesByName(ProcessName))
+        var order = new List<int>();
+        if (FindGame() is { } game) order.Add(game.Pid);
+        order.AddRange(AllGamePids().Where(pid => !order.Contains(pid)));
+
+        foreach (var pid in order)
         {
-            try
+            Process p;
+            try { p = Process.GetProcessById(pid); }
+            catch { continue; } // already gone with an earlier tree
+            using (p)
             {
-                p.Kill(entireProcessTree: true);
-                p.WaitForExit(5000);
-            }
-            catch (Exception ex)
-            {
-                _log.LogWarning(ex, "Failed to kill GMod pid={Pid}", p.Id);
-            }
-            finally
-            {
-                p.Dispose();
+                try
+                {
+                    if (p.HasExited) continue;
+                    p.Kill(entireProcessTree: true);
+                    p.WaitForExit(5000);
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning(ex, "Failed to kill GMod pid={Pid}", pid);
+                }
             }
         }
     }
 
-    // Finds the visible "Garry's Mod" top-level window. The launcher chain spawns
-    // several gmod.exe processes (CEF/Steam helpers); only the one owning the visible
-    // game window matches, so we enumerate top-level windows across all of them.
+    // Finds the visible "Garry's Mod" top-level window. The game runs alongside several
+    // helper processes under the same image names; only the one owning the visible game
+    // window matches, so we enumerate top-level windows across all of them.
     // Returns IntPtr.Zero if not found.
     [SupportedOSPlatform("windows")]
     private static IntPtr FindGameWindow()
     {
-        var pids = new HashSet<int>();
-        foreach (var p in Process.GetProcessesByName(ProcessName))
-        {
-            pids.Add(p.Id);
-            p.Dispose();
-        }
+        var pids = AllGamePids().ToHashSet();
         if (pids.Count == 0) return IntPtr.Zero;
 
         var target = IntPtr.Zero;
@@ -407,23 +504,16 @@ public sealed class GameProcessManager
         [DllImport("kernel32.dll")]
         public static extern uint GetCurrentThreadId();
     }
-
-    private static Process? FindRunning()
-    {
-        // Take the first hit; Steam prevents multiple GMod instances by design,
-        // so in practice this is at most one process.
-        var processes = Process.GetProcessesByName(ProcessName);
-        if (processes.Length == 0) return null;
-
-        for (var i = 1; i < processes.Length; i++)
-        {
-            processes[i].Dispose();
-        }
-        return processes[0];
-    }
 }
 
-public sealed record ProcessSnapshot(bool Running, int? Pid, TimeSpan? Uptime, string LastArgs);
+/// <summary>
+/// The detected game process. <see cref="CommandLine"/> is its real command line read via WMI:
+/// null off-Windows, when the game isn't running, or on any WMI failure.
+/// </summary>
+public sealed record ProcessSnapshot(bool Running, int? Pid, string? Name, TimeSpan? Uptime, string LastArgs, string? CommandLine);
+
+/// <summary>One process running under a game image name. ParentPid and CommandLine are null when WMI is unavailable.</summary>
+internal sealed record GameProcessInfo(int Pid, string Name, int? ParentPid, string? CommandLine, bool HasMainWindow);
 
 public enum CloseMethod
 {
